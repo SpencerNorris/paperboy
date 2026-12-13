@@ -158,6 +158,17 @@ def test_media_min_free_gb_default_env_and_bounds(monkeypatch):
         load_settings("default", {"media_min_free_gb": -1})
 
 
+def test_media_stall_seconds_default_env_and_bounds(monkeypatch):
+    from pydantic import ValidationError
+
+    monkeypatch.delenv("PAPERBOY_MEDIA_STALL_SECONDS", raising=False)
+    assert load_settings("default", {}).media_stall_seconds == 300
+    monkeypatch.setenv("PAPERBOY_MEDIA_STALL_SECONDS", "120")
+    assert load_settings("default", {}).media_stall_seconds == 120
+    with pytest.raises(ValidationError):
+        load_settings("default", {"media_stall_seconds": 0})
+
+
 def test_media_store_defaults_env_and_validation(monkeypatch):
     from pydantic import ValidationError
 

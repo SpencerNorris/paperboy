@@ -8,6 +8,7 @@ from paperboy import app as composition
 from paperboy.cli import app
 from paperboy.doctor import Check
 from paperboy.store.db import Store
+from tests.test_cli import _WIDE_ENV, _plain_output
 from tests.test_fetch_from_list import BYTES, LIST, _gateway, _seed_store
 
 runner = CliRunner()
@@ -90,6 +91,44 @@ def test_live_run_exit_codes_and_default_report_path(tmp_path, monkeypatch):
     assert again.exit_code == 0, again.stdout
     assert "already_stored" in again.stdout
     assert gw.download_media_calls == [1, 11, 2, 3, 12]  # the first run's, none added
+
+
+def test_media_stall_seconds_reaches_settings(tmp_path, monkeypatch):
+    path = _prepare(tmp_path)
+    gw = _gateway(BYTES)
+    seen = {}
+
+    async def fake_build_gateway(settings, secrets, profile, store):
+        del secrets, profile, store
+        seen["settings"] = settings
+        return gw
+
+    monkeypatch.setattr(composition, "build_gateway", fake_build_gateway)
+    result = runner.invoke(
+        app,
+        ["fetch-from-list", str(path), "--profile", "p", "--unsafe", "--media-min-free-gb", "0",
+         "--media-stall-seconds", "45", "--report", str(tmp_path / "r.csv")],
+        env=_env(tmp_path),
+    )
+    assert result.exit_code == 0, result.stdout
+    assert seen["settings"].media_stall_seconds == 45
+
+
+def test_media_stall_seconds_zero_is_rejected(tmp_path, monkeypatch):
+    path = _prepare(tmp_path)
+
+    async def fake_build_gateway(settings, secrets, profile, store):
+        raise AssertionError("must be rejected before any gateway is built")
+
+    monkeypatch.setattr(composition, "build_gateway", fake_build_gateway)
+    result = runner.invoke(
+        app,
+        ["fetch-from-list", str(path), "--profile", "p", "--unsafe",
+         "--media-stall-seconds", "0"],
+        env={**_env(tmp_path), **_WIDE_ENV},
+    )
+    assert result.exit_code != 0
+    assert "media-stall-seconds" in _plain_output(result)
 
 
 def test_stopped_run_exits_1_and_still_writes_the_report(tmp_path, monkeypatch):

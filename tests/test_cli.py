@@ -428,6 +428,36 @@ def test_collect_media_min_free_gb_reaches_settings(tmp_path, monkeypatch):
     assert seen["settings"].media_min_free_gb == 0.5
 
 
+def test_collect_media_stall_seconds_reaches_settings(tmp_path, monkeypatch):
+    seen = {}
+
+    async def fake_build_gateway(settings, secrets, profile, store):
+        del secrets, profile, store
+        seen["settings"] = settings
+        return FakeGateway(_fixtures())
+
+    monkeypatch.setattr(composition, "build_gateway", fake_build_gateway)
+    result = runner.invoke(
+        app,
+        ["collect", "@x", "--profile", "clitest_stall", "--media",
+         "--media-stall-seconds", "90", "--unsafe"],
+        env={"PAPERBOY_DATA_DIR": str(tmp_path)},
+    )
+    assert result.exit_code == 0, result.stdout
+    assert seen["settings"].media_stall_seconds == 90
+
+
+def test_collect_media_stall_seconds_rejects_zero(tmp_path):
+    result = runner.invoke(
+        app,
+        ["collect", "@x", "--profile", "clitest_stall0", "--media",
+         "--media-stall-seconds", "0", "--unsafe"],
+        env={"PAPERBOY_DATA_DIR": str(tmp_path), **_WIDE_ENV},
+    )
+    assert result.exit_code != 0
+    assert "media-stall-seconds" in _plain_output(result)
+
+
 def test_collect_exits_nonzero_when_the_target_itself_cannot_be_used(tmp_path, monkeypatch):
     # Issue #56: a deleted/renamed handle (or a private channel) skips the
     # `channel` phase. Nothing is collected, so `collect` must say so and exit

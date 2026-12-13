@@ -117,6 +117,11 @@ def build_client(settings: Settings, secrets: SecretStore, profile: str) -> Tele
         # a nonzero threshold here would let Telethon silently sleep through
         # a FLOOD_WAIT before Budget.call ever sees the exception to record.
         "flood_sleep_threshold": 0,
+        # When Telethon's own retries of a Telegram "internal issues" error
+        # (ServerError, TIMEOUT -503, ...) run out, re-raise that error rather
+        # than a bare ValueError("Request was unsuccessful N time(s)"), so
+        # errors.classify can see what failed and retry it (#112).
+        "raise_last_call_error": True,
     }
     if settings.proxy:
         client_kwargs["proxy"] = _parse_proxy(settings.proxy)
