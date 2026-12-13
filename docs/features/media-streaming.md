@@ -18,6 +18,8 @@ not fill the disk.
   `>= 0`; `0` disables the floor). On `collect`, with `--media`.
 - `--media-max-mb N` (unchanged, #57): skip files whose recorded size exceeds
   N MB before requesting them.
+- `--media-stall-seconds S` / `PAPERBOY_MEDIA_STALL_SECONDS` (default `300`,
+  `>= 1`; #110): the stall watchdog's limit. On `collect` and `fetch-from-list`.
 
 ## Behaviour
 
@@ -40,6 +42,26 @@ not fill the disk.
   a flood wait or transient error, and the gateway retries once on an
   expired file reference; each attempt calls `sink.reset()` first (truncate,
   fresh hash), so a retry never appends to a partial file.
+- **Stall watchdog (#110).** A Telegram connection reset mid-file can leave
+  Telethon's in-flight `upload.getFile` neither completing nor raising, so an
+  unguarded download hangs forever (seen live: ~50 h with no bytes and no
+  error). Each download attempt therefore runs under
+  `stall_watchdog.run_with_stall_watchdog`: the download is a child task,
+  and every 10 s (or every `S` s if smaller) the watchdog samples the
+  attempt's byte count (`sink.size`; for avatars, Telethon's
+  `progress_callback`). If the count has not changed for
+  `media_stall_seconds`, it logs a WARNING (`upload.getFile for msg <id>
+  stalled: no new bytes for <n>s (<bytes> bytes received)`), cancels the
+  child, waits for it to finish, and raises `TimeoutError`. `Budget.call`
+  treats that as a transient error: a fresh attempt with `sink.reset()` after
+  the usual 5/10/20 s x factor backoff, and a 4th stall ends the phase with a
+  `PhaseStop` naming the msg id. It only counts *gaps* in progress, never a
+  file's total time, so a large video at ~0.25 MB/s is never cut off. A
+  cancellation from outside (Ctrl-C, the run ending) still wins: it
+  propagates as a cancellation, not a stall, and the child is always
+  cancelled and awaited first, so no task leaks. The watchdog's clock is
+  `time.monotonic` (injectable on `TelethonGateway` for tests), not
+  `Budget`'s wall clock.
 - **Declared-size guard.** `_recorded_size` (document size, or the largest
   photo/`VideoSize` variant) becomes the sink's `limit`. A stream that
   exceeds it raises `MediaSizeExceeded` (not an `OSError`, so `Budget` does

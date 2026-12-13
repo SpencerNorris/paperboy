@@ -9,9 +9,13 @@ call routed through `Budget.call`).
 
 from __future__ import annotations
 
+import asyncio
 import base64
-from collections.abc import AsyncIterator, Awaitable, Iterable
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from typing import TYPE_CHECKING, Any, Protocol, cast
+
+from paperboy.stall_watchdog import run_with_stall_watchdog
 
 if TYPE_CHECKING:
     from telethon import TelegramClient
@@ -644,11 +648,41 @@ class TelethonGateway:
     to the TL response shape that request actually returns — a typing aid
     only; every cast target is a real `TLObject` verified against the
     installed layer (ADR-0001), never a runtime behavior change.
+
+    `monotonic` and `sleep` drive the media-download stall watchdog (#110,
+    `stall_watchdog.py`). They are separate from `Budget`'s clock and sleeper
+    on purpose: Budget's clock is wall time (it can jump), and its sleeper may
+    be a plain sync callable in tests, which would never yield to the
+    download task between watchdog ticks.
     """
 
-    def __init__(self, client: TelegramClient, budget: Budget) -> None:
+    def __init__(
+        self,
+        client: TelegramClient,
+        budget: Budget,
+        *,
+        monotonic: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
         self.client = client
         self.budget = budget
+        self._monotonic = monotonic
+        self._sleep = sleep
+
+    def _watched(
+        self, awaitable: Awaitable[object], progress: Callable[[], int], what: str
+    ) -> Awaitable[object]:
+        """Wrap one download attempt in the stall watchdog (#110): no new bytes
+        for `settings.media_stall_seconds` cancels it and raises `TimeoutError`,
+        which `Budget.call` retries as a transient error."""
+        return run_with_stall_watchdog(
+            awaitable,
+            progress=progress,
+            stall_seconds=self.budget.settings.media_stall_seconds,
+            what=what,
+            monotonic=self._monotonic,
+            sleep=self._sleep,
+        )
 
     async def resolve(self, target_value: str) -> dict:
         from telethon.tl.functions.contacts import ResolveUsernameRequest
@@ -883,8 +917,14 @@ class TelethonGateway:
                 # `hints.FileLike` has no protocol case for a duck-typed
                 # writer, so the `Any` cast is a stub gap, not a real type
                 # mismatch. Telethon returns `None` when there is nothing to
-                # download (non-Photo/Document, empty size).
-                return self.client.download_media(tl_message, file=cast(Any, sink))
+                # download (non-Photo/Document, empty size). The watchdog
+                # (#110) turns a download that stops delivering bytes into a
+                # retryable `TimeoutError`; the sink's byte count is progress.
+                return self._watched(
+                    self.client.download_media(tl_message, file=cast(Any, sink)),
+                    lambda: sink.size,
+                    f"upload.getFile for msg {msg_id}",
+                )
 
             return await self.budget.call("upload.getFile", _attempt) is not None
 
@@ -1077,20 +1117,32 @@ class TelethonGateway:
             file_reference=_file_reference(photo),
             thumb_size=_largest_photo_size(photo.get("sizes") or []),
         )
-        try:
+        received = 0  # bytes of the current attempt, fed by progress_callback
+
+        def _on_progress(current: int, _total: int) -> None:
+            nonlocal received
+            received = current
+
+        def _attempt() -> Awaitable[object]:
+            nonlocal received
+            received = 0  # every Budget attempt starts from zero
             # `file=bytes` is Telethon's documented "return the bytes" idiom
             # (same `Any` cast as `download_media`, a stub gap). `dc_id` is
             # typed `int` in Telethon's source despite defaulting to `None`
             # (an optional DC hint) — the same kind of stub gap, cast here too.
-            return cast(
-                bytes | None,
-                await self.budget.call(
-                    "upload.getFile",
-                    lambda: self.client.download_file(
-                        location, file=cast(Any, bytes), dc_id=cast(Any, photo.get("dc_id"))
-                    ),
+            # Telethon calls `progress_callback(f.tell(), size)` after every
+            # chunk of its in-memory buffer; the watchdog (#110) reads it.
+            return self._watched(
+                self.client.download_file(
+                    location, file=cast(Any, bytes), dc_id=cast(Any, photo.get("dc_id")),
+                    progress_callback=_on_progress,
                 ),
+                lambda: received,
+                f"upload.getFile for photo {photo['id']}",
             )
+
+        try:
+            return cast(bytes | None, await self.budget.call("upload.getFile", _attempt))
         except FileReferenceExpiredError as exc:
             # The reference came from THIS run's getUserPhotos; a second fetch
             # would rarely help within the same pass. Skip this one avatar.

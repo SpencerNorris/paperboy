@@ -27,15 +27,18 @@ every row.
 
 ```
 paperboy fetch-from-list LIST [--profile P] [--no-media] [--media-max-mb N]
-                              [--media-min-free-gb G] [--media-store gs://B/P]
+                              [--media-min-free-gb G] [--media-stall-seconds S]
+                              [--media-store gs://B/P]
                               [--report OUT.csv] [--dry-run] [--unsafe]
                               [--exclude-target T ...]
                               [--max-rpc N] [--pacing-factor F] [--max-flood-sleep S]
 ```
 
 `--no-media` fetches and projects the posts only (no media phase, no
-`MediaSelection`); `--media-max-mb` and `--media-min-free-gb` are then accepted
-and unused.
+`MediaSelection`); `--media-max-mb`, `--media-min-free-gb` and
+`--media-stall-seconds` are then accepted and unused. `--media-stall-seconds`
+(default 300, #110) cancels and retries a download that receives no new bytes
+for that long; see `media-streaming.md`, "Stall watchdog".
 
 ## Input
 

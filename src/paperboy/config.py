@@ -175,6 +175,11 @@ class Settings(BaseSettings):
     # volume. Checked before each download against `free - declared size`;
     # the media phase stops cleanly when it would be crossed. 0 disables.
     media_min_free_gb: float = Field(default=5.0, ge=0)
+    # `--media-stall-seconds` (issue #110): a media download attempt that
+    # receives no new bytes for this long is cancelled and retried as a
+    # transient error. Progress-based, not a whole-file timeout: a large video
+    # at ~0.25 MB/s legitimately takes hours.
+    media_stall_seconds: int = Field(default=300, ge=1)
     # Where this run's media goes (#63, ADR-0008): None = the local profile folder,
     # `gs://<bucket>/<prefix>` = a GCS bucket (no local copy). The bucket must be in
     # `media_store_buckets` (comma-separated) so a typo cannot send evidence to

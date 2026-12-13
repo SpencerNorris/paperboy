@@ -84,6 +84,10 @@ _FLOOD_HELP = (
     "Longest single FLOOD_WAIT (seconds, margin included) to sleep through before "
     "stopping the phase (default 3600)."
 )
+_STALL_HELP = (
+    "Cancel and retry a media download that receives no new bytes for this many "
+    "seconds (default 300). Counts only gaps in progress, never a slow file's total time."
+)
 
 
 def _load_settings_or_exit(profile: str, overrides: dict[str, object]) -> Settings:
@@ -253,6 +257,9 @@ def collect(
         help="With --media: stop the media phase when free disk on the media volume, minus "
              "the next file's declared size, would fall below this many GB (default 5).",
     ),
+    media_stall_seconds: int = typer.Option(
+        None, "--media-stall-seconds", min=1, help=_STALL_HELP
+    ),
     media_store: str = typer.Option(None, "--media-store", help=_MEDIA_STORE_HELP),
 ) -> None:
     """Collect channel metadata, full message history, and the discovery/
@@ -295,6 +302,8 @@ def collect(
         overrides["media_max_mb"] = media_max_mb
     if media_min_free_gb is not None:
         overrides["media_min_free_gb"] = media_min_free_gb
+    if media_stall_seconds is not None:
+        overrides["media_stall_seconds"] = media_stall_seconds
     if media_store is not None:
         overrides["media_store"] = media_store
     if unsafe:
@@ -525,6 +534,9 @@ def fetch_from_list_cmd(
         help="Stop when free disk, minus the next file's declared size, would fall below "
              "this many GB (default 5).",
     ),
+    media_stall_seconds: int = typer.Option(
+        None, "--media-stall-seconds", min=1, help=_STALL_HELP
+    ),
     report: Annotated[
         Path | None,
         typer.Option(
@@ -568,6 +580,8 @@ def fetch_from_list_cmd(
         overrides["media_max_mb"] = media_max_mb
     if media_min_free_gb is not None:
         overrides["media_min_free_gb"] = media_min_free_gb
+    if media_stall_seconds is not None:
+        overrides["media_stall_seconds"] = media_stall_seconds
     if max_rpc is not None:
         overrides["max_rpc_per_run"] = max_rpc
     if pacing_factor is not None:

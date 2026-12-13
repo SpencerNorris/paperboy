@@ -4,7 +4,9 @@ fresh sink, size overruns are never retried, no network involved."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -12,7 +14,7 @@ from typing import Any, cast
 import pytest
 from telethon.errors import FileReferenceExpiredError
 
-from paperboy.budget import Budget, SkipAndRecord
+from paperboy.budget import Budget, PhaseStop, SkipAndRecord
 from paperboy.config import load_settings
 from paperboy.gateway import TelethonGateway
 from paperboy.media_sink import MediaSink, MediaSizeExceeded
@@ -124,3 +126,217 @@ async def test_non_downloadable_media_returns_false(tmp_path: Path) -> None:
     with MediaSink(tmp_path / "t.part") as sink:
         assert await gw.download_media(IC, {"id": 7}, sink) is False
     assert sink.size == 0
+
+
+# --- #110: the progress watchdog ------------------------------------------------
+#
+# A fake monotonic clock and a sleep that advances it, so a 300 s stall takes
+# no wall time. The sleep really yields (`asyncio.sleep(0)`) so the download
+# task runs between watchdog ticks.
+
+STALL = 300
+
+
+class _FakeTime:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.now += seconds
+        await asyncio.sleep(0)
+
+
+class _Hang:
+    """A scripted attempt that writes `chunks` and then never returns, like an
+    `upload.getFile` lost to a connection reset (#110). Records cancellation."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self.chunks = chunks
+        self.cancelled = False
+
+
+class _Trickle:
+    """A scripted attempt that writes one chunk every `gap` fake seconds."""
+
+    def __init__(self, chunks: list[bytes], gap: float, time: _FakeTime) -> None:
+        self.chunks, self.gap, self.time = chunks, gap, time
+
+
+class _WatchedClient(_FakeClient):
+    def __init__(self, steps: list[Any]) -> None:
+        super().__init__(steps)
+
+    async def download_media(self, _msg: object, file: Any = None) -> Any:
+        step = self.steps[self.download_calls]
+        if isinstance(step, _Hang):
+            self.download_calls += 1
+            for chunk in step.chunks:
+                file.write(chunk)
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                step.cancelled = True
+                raise
+        if isinstance(step, _Trickle):
+            self.download_calls += 1
+            for chunk in step.chunks:
+                # Advance the shared fake clock by `gap` without yielding a
+                # watchdog tick's worth at once: real progress interleaves.
+                await step.time.sleep(step.gap)
+                file.write(chunk)
+            return "ok"
+        return await super().download_media(_msg, file)
+
+
+def _watched_gateway(tmp_path: Path, client: object, time: _FakeTime) -> TelethonGateway:
+    store = Store.open(tmp_path / "p.sqlite")
+    settings = load_settings(
+        "default", {"flood_sleep_threshold": 3600, "media_stall_seconds": STALL}
+    )
+    budget = Budget(settings, store, sleeper=lambda s: None, min_interval=0)
+    return TelethonGateway(
+        cast(Any, client), budget, monotonic=time.monotonic, sleep=time.sleep
+    )
+
+
+def _no_other_tasks() -> bool:
+    return asyncio.all_tasks() == {asyncio.current_task()}
+
+
+@pytest.mark.asyncio
+async def test_stalled_download_is_cancelled_and_retried_clean(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    time = _FakeTime()
+    hang = _Hang([b"partial-garbage"])
+    client = _WatchedClient([hang, _Step([FULL[:5], FULL[5:]])])
+    gw = _watched_gateway(tmp_path, client, time)
+    with caplog.at_level(logging.WARNING), MediaSink(tmp_path / "t.part") as sink:
+        assert await gw.download_media(IC, {"id": 7}, sink) is True
+    assert client.download_calls == 2
+    assert hang.cancelled
+    assert time.now >= STALL
+    assert sink.sha256 == hashlib.sha256(FULL).hexdigest()
+    assert sink.size == len(FULL)
+    assert (tmp_path / "t.part").read_bytes() == FULL
+    stall_lines = [r.getMessage() for r in caplog.records if "stalled" in r.getMessage()]
+    assert len(stall_lines) == 1
+    assert stall_lines[0].startswith("upload.getFile for msg 7 stalled")
+    assert "15 bytes" in stall_lines[0]
+    assert any("transient error on upload.getFile (TimeoutError)" in r.getMessage()
+               for r in caplog.records)
+    assert _no_other_tasks()
+
+
+@pytest.mark.asyncio
+async def test_slow_but_steady_download_does_not_trip_the_watchdog(tmp_path: Path) -> None:
+    time = _FakeTime()
+    chunks = [FULL[i:i + 2] for i in range(0, len(FULL), 2)]  # 8 chunks
+    gap = STALL * 0.5  # every gap is under the stall limit ...
+    client = _WatchedClient([_Trickle(chunks, gap, time)])
+    gw = _watched_gateway(tmp_path, client, time)
+    with MediaSink(tmp_path / "t.part") as sink:
+        assert await gw.download_media(IC, {"id": 7}, sink) is True
+    assert time.now > 3 * STALL  # ... but the whole file takes far longer
+    assert client.download_calls == 1
+    assert sink.sha256 == hashlib.sha256(FULL).hexdigest()
+    assert _no_other_tasks()
+
+
+@pytest.mark.asyncio
+async def test_stall_on_every_attempt_ends_in_phase_stop(tmp_path: Path) -> None:
+    time = _FakeTime()
+    hangs = [_Hang([b"x"]) for _ in range(4)]  # 1 attempt + MAX_TRANSIENT_RETRIES
+    client = _WatchedClient(list(hangs))
+    gw = _watched_gateway(tmp_path, client, time)
+    with (
+        MediaSink(tmp_path / "t.part") as sink,
+        pytest.raises(PhaseStop, match=r"msg 7 stalled") as ei,
+    ):
+        await gw.download_media(IC, {"id": 7}, sink)
+    assert isinstance(ei.value.__cause__, TimeoutError)
+    assert client.download_calls == 4
+    assert all(h.cancelled for h in hangs)
+    assert _no_other_tasks()
+
+
+@pytest.mark.asyncio
+async def test_outer_cancel_wins_over_the_watchdog_and_leaks_nothing(
+    tmp_path: Path,
+) -> None:
+    time = _FakeTime()
+    hang = _Hang([b"x"])
+    client = _WatchedClient([hang, _Step([FULL])])
+    gw = _watched_gateway(tmp_path, client, time)
+    with MediaSink(tmp_path / "t.part") as sink:
+        outer = asyncio.ensure_future(gw.download_media(IC, {"id": 7}, sink))
+        for _ in range(5):  # let it reach the hang, well short of the stall
+            await asyncio.sleep(0)
+        assert client.download_calls == 1 and not outer.done()
+        outer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await outer
+    assert hang.cancelled
+    assert client.download_calls == 1  # cancelled, not retried
+    assert time.now < STALL
+    assert _no_other_tasks()
+
+
+@pytest.mark.asyncio
+async def test_default_clock_and_sleep_catch_a_real_stall(tmp_path: Path) -> None:
+    """The production defaults (`time.monotonic`, `asyncio.sleep`), un-faked:
+    a 1 s stall limit (so a 1 s tick) on a hung attempt, in real time."""
+    store = Store.open(tmp_path / "p.sqlite")
+    settings = load_settings(
+        "default", {"flood_sleep_threshold": 3600, "media_stall_seconds": 1}
+    )
+    budget = Budget(settings, store, sleeper=lambda s: None, min_interval=0)
+    hang = _Hang([b"x"])
+    client = _WatchedClient([hang, _Step([FULL])])
+    gw = TelethonGateway(cast(Any, client), budget)
+    with MediaSink(tmp_path / "t.part") as sink:
+        ok = await asyncio.wait_for(gw.download_media(IC, {"id": 7}, sink), timeout=10)
+    assert ok is True
+    assert client.download_calls == 2 and hang.cancelled
+    assert sink.sha256 == hashlib.sha256(FULL).hexdigest()
+    assert _no_other_tasks()
+
+
+class _PhotoClient:
+    """`download_file` for avatars: hangs on the first call, then returns bytes,
+    reporting progress through Telethon's `progress_callback`."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.cancelled = False
+
+    async def download_file(
+        self, _loc: object, file: Any = None, dc_id: Any = None,
+        progress_callback: Any = None,
+    ) -> bytes:
+        del file, dc_id
+        self.calls += 1
+        progress_callback(4, 16)
+        if self.calls == 1:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
+        progress_callback(16, 16)
+        return FULL
+
+
+@pytest.mark.asyncio
+async def test_stalled_avatar_download_is_retried(tmp_path: Path) -> None:
+    time = _FakeTime()
+    client = _PhotoClient()
+    gw = _watched_gateway(tmp_path, client, time)
+    photo = {"id": 9, "access_hash": 1, "file_reference": "", "sizes": []}
+    assert await gw.download_user_photo(photo) == FULL
+    assert client.calls == 2 and client.cancelled
+    assert time.now >= STALL
+    assert _no_other_tasks()

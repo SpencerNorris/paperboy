@@ -92,6 +92,27 @@ def test_live_run_exit_codes_and_default_report_path(tmp_path, monkeypatch):
     assert gw.download_media_calls == [1, 11, 2, 3, 12]  # the first run's, none added
 
 
+def test_media_stall_seconds_reaches_settings(tmp_path, monkeypatch):
+    path = _prepare(tmp_path)
+    gw = _gateway(BYTES)
+    seen = {}
+
+    async def fake_build_gateway(settings, secrets, profile, store):
+        del secrets, profile, store
+        seen["settings"] = settings
+        return gw
+
+    monkeypatch.setattr(composition, "build_gateway", fake_build_gateway)
+    result = runner.invoke(
+        app,
+        ["fetch-from-list", str(path), "--profile", "p", "--unsafe", "--media-min-free-gb", "0",
+         "--media-stall-seconds", "45", "--report", str(tmp_path / "r.csv")],
+        env=_env(tmp_path),
+    )
+    assert result.exit_code == 0, result.stdout
+    assert seen["settings"].media_stall_seconds == 45
+
+
 def test_stopped_run_exits_1_and_still_writes_the_report(tmp_path, monkeypatch):
     from paperboy.budget import HardStop
 
