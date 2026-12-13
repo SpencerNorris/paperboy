@@ -149,15 +149,34 @@ def is_flood_wait(exc: BaseException) -> bool:
     return isinstance(exc, FloodWaitError | FakeFlood)
 
 
+def _server_side_transient_classes() -> tuple[type[Exception], ...]:
+    """Telegram-side "internal issues" errors that Telethon itself retries (#112).
+
+    Telethon's `_call` retries exactly these `request_retries` times (2 s
+    apart), logging "Telegram is having internal issues". When every attempt
+    fails it re-raises the last one (`app.build_client` sets
+    `raise_last_call_error=True`; without it Telethon raises a bare
+    `ValueError("Request was unsuccessful N time(s)")` that nothing could
+    classify). They say nothing about the request itself (`TIMEOUT` -503 is
+    `TimedOutError`, not the builtin `TimeoutError`), so a later attempt can
+    succeed: RETRY, under `Budget.call`'s bounded transient backoff.
+    """
+    from telethon.errors import ServerError, TimedOutError
+
+    # ServerError (500 class) covers RpcCallFail, RpcMcgetFail, InterdcCallError
+    # and InterdcCallRichError: the rest of Telethon's internal-issues list.
+    return (ServerError, TimedOutError)
+
+
 def classify(exc: BaseException, threshold: int = DEFAULT_FLOOD_SLEEP_THRESHOLD) -> Disposition:
     """Map one RPC exception to a `Disposition` per spec §8.
 
     Order matters: a flood-wait check comes first (it duck-types on
     `.seconds`, which only `FloodWaitError`/`FakeFlood` carry), then the
-    explicit skip/hard-stop class lists, then transient network errors
-    (retryable), and finally — since "no exception is swallowed" — anything
-    unrecognized is re-raised as itself rather than mapped to a made-up
-    disposition.
+    explicit skip/hard-stop class lists, then transient network errors and
+    Telegram's server-side "internal issues" errors (retryable, #112), and
+    finally — since "no exception is swallowed" — anything unrecognized is
+    re-raised as itself rather than mapped to a made-up disposition.
     """
     from telethon.errors import FloodWaitError
 
@@ -168,5 +187,7 @@ def classify(exc: BaseException, threshold: int = DEFAULT_FLOOD_SLEEP_THRESHOLD)
     if isinstance(exc, _hard_stop_error_classes()):
         return Disposition.HARD_STOP
     if isinstance(exc, ConnectionError | TimeoutError | OSError):
+        return Disposition.RETRY
+    if isinstance(exc, _server_side_transient_classes()):
         return Disposition.RETRY
     raise exc

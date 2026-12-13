@@ -42,6 +42,17 @@ not fill the disk.
   a flood wait or transient error, and the gateway retries once on an
   expired file reference; each attempt calls `sink.reset()` first (truncate,
   fresh hash), so a retry never appends to a partial file.
+- **Telegram "internal issues" are transient (#112).** Telethon retries
+  `ServerError` (500 class) and `TIMEOUT` (-503, `TimedOutError`) itself, up to
+  6 times, 2 s apart, logging `Telegram is having internal issues`. Once those
+  run out, `app.build_client`'s `raise_last_call_error=True` makes it re-raise
+  the last such error. (Without that, it raised a bare
+  `ValueError("Request was unsuccessful 6 time(s)")`, and one bad file
+  crashed a 1,310-row `fetch-from-list` run live on 2026-12-13.)
+  `errors.classify` maps these errors to RETRY, so `Budget.call` backs off
+  5/10/20 s × factor, as for any transient error. A 4th failure ends the phase
+  with a `PhaseStop` instead of crashing the process, so the report, custody
+  rows and exit status stay normal.
 - **Stall watchdog (#110).** A Telegram connection reset mid-file can leave
   Telethon's in-flight `upload.getFile` neither completing nor raising, so an
   unguarded download hangs forever (seen live: ~50 h with no bytes and no
