@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+from collections.abc import Awaitable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -165,11 +166,34 @@ class _Trickle:
         self.chunks, self.gap, self.time = chunks, gap, time
 
 
-class _WatchedClient(_FakeClient):
-    def __init__(self, steps: list[Any]) -> None:
-        super().__init__(steps)
+class _Reconnectable:
+    """Telethon's public `disconnect()` (returns an awaitable inside a running
+    loop) and `connect()`, recorded in `events`. `connect_failures` makes the
+    first N `connect()` calls raise `ConnectionError`."""
+
+    def __init__(self, *, connect_failures: int = 0) -> None:
+        self.events: list[str] = []
+        self.connect_failures = connect_failures
+
+    def disconnect(self) -> Awaitable[None]:
+        self.events.append("disconnect")
+        return asyncio.sleep(0)
+
+    async def connect(self) -> None:
+        if self.connect_failures:
+            self.connect_failures -= 1
+            self.events.append("connect-failed")
+            raise ConnectionError("connect refused")
+        self.events.append("connect")
+
+
+class _WatchedClient(_FakeClient, _Reconnectable):
+    def __init__(self, steps: list[Any], *, connect_failures: int = 0) -> None:
+        _FakeClient.__init__(self, steps)
+        _Reconnectable.__init__(self, connect_failures=connect_failures)
 
     async def download_media(self, _msg: object, file: Any = None) -> Any:
+        self.events.append("download")
         step = self.steps[self.download_calls]
         if isinstance(step, _Hang):
             self.download_calls += 1
@@ -222,11 +246,11 @@ async def test_stalled_download_is_cancelled_and_retried_clean(
     assert sink.sha256 == hashlib.sha256(FULL).hexdigest()
     assert sink.size == len(FULL)
     assert (tmp_path / "t.part").read_bytes() == FULL
-    stall_lines = [r.getMessage() for r in caplog.records if "stalled" in r.getMessage()]
+    stall_lines = [r.getMessage() for r in caplog.records if "stalled: no new" in r.getMessage()]
     assert len(stall_lines) == 1
     assert stall_lines[0].startswith("upload.getFile for msg 7 stalled")
     assert "15 bytes" in stall_lines[0]
-    assert any("transient error on upload.getFile (TimeoutError)" in r.getMessage()
+    assert any("transient error on upload.getFile (DownloadStalled)" in r.getMessage()
                for r in caplog.records)
     assert _no_other_tasks()
 
@@ -305,11 +329,12 @@ async def test_default_clock_and_sleep_catch_a_real_stall(tmp_path: Path) -> Non
     assert _no_other_tasks()
 
 
-class _PhotoClient:
+class _PhotoClient(_Reconnectable):
     """`download_file` for avatars: hangs on the first call, then returns bytes,
     reporting progress through Telethon's `progress_callback`."""
 
     def __init__(self) -> None:
+        super().__init__()
         self.calls = 0
         self.cancelled = False
 
@@ -318,6 +343,7 @@ class _PhotoClient:
         progress_callback: Any = None,
     ) -> bytes:
         del file, dc_id
+        self.events.append("download")
         self.calls += 1
         progress_callback(4, 16)
         if self.calls == 1:
@@ -340,3 +366,101 @@ async def test_stalled_avatar_download_is_retried(tmp_path: Path) -> None:
     assert client.calls == 2 and client.cancelled
     assert time.now >= STALL
     assert _no_other_tasks()
+    assert client.events == ["download", "disconnect", "connect", "download"]
+
+
+class _SteadyPhotoClient(_Reconnectable):
+    """Avatar `download_file` whose progress callbacks keep arriving, each gap
+    under the stall limit, for far longer than the limit in total."""
+
+    def __init__(self, time: _FakeTime, parts: int, gap: float) -> None:
+        super().__init__()
+        self.time, self.parts, self.gap = time, parts, gap
+        self.calls = 0
+
+    async def download_file(
+        self, _loc: object, file: Any = None, dc_id: Any = None,
+        progress_callback: Any = None,
+    ) -> bytes:
+        del file, dc_id
+        self.calls += 1
+        for i in range(1, self.parts + 1):
+            await self.time.sleep(self.gap)
+            progress_callback(i * 2, self.parts * 2)
+        return FULL
+
+
+@pytest.mark.asyncio
+async def test_steady_avatar_progress_does_not_trip_the_watchdog(tmp_path: Path) -> None:
+    """Proves `received` (fed by `progress_callback`) really drives progress:
+    without it, the counter would sit at 0 and the watchdog would fire."""
+    time = _FakeTime()
+    client = _SteadyPhotoClient(time, parts=8, gap=STALL * 0.5)
+    gw = _watched_gateway(tmp_path, client, time)
+    photo = {"id": 9, "access_hash": 1, "file_reference": "", "sizes": []}
+    assert await gw.download_user_photo(photo) == FULL
+    assert time.now > 3 * STALL
+    assert client.calls == 1 and client.events == []
+    assert _no_other_tasks()
+
+
+@pytest.mark.asyncio
+async def test_stall_reconnects_before_the_retry(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """After a stall the next attempt first drops every connection (public
+    `disconnect()`, which also forgets exported DC senders) and reconnects."""
+    time = _FakeTime()
+    client = _WatchedClient([_Hang([b"x"]), _Step([FULL])])
+    gw = _watched_gateway(tmp_path, client, time)
+    with caplog.at_level(logging.WARNING), MediaSink(tmp_path / "t.part") as sink:
+        assert await gw.download_media(IC, {"id": 7}, sink) is True
+    assert client.events == ["download", "disconnect", "connect", "download"]
+    assert any(
+        r.getMessage().startswith("upload.getFile for msg 7: reconnecting to Telegram")
+        and r.levelno == logging.WARNING
+        for r in caplog.records
+    )
+    assert _no_other_tasks()
+
+
+@pytest.mark.asyncio
+async def test_non_stall_transient_error_does_not_reconnect(tmp_path: Path) -> None:
+    time = _FakeTime()
+    client = _WatchedClient([_Step([b"abc"], ConnectionError("reset")), _Step([FULL])])
+    gw = _watched_gateway(tmp_path, client, time)
+    with MediaSink(tmp_path / "t.part") as sink:
+        assert await gw.download_media(IC, {"id": 7}, sink) is True
+    assert client.events == ["download", "download"]
+
+
+@pytest.mark.asyncio
+async def test_failed_reconnect_is_retried_then_the_download_runs(tmp_path: Path) -> None:
+    """A `connect()` that raises is a transient error of that attempt: Budget
+    retries, and the next attempt reconnects again before downloading."""
+    time = _FakeTime()
+    client = _WatchedClient([_Hang([b"x"]), _Step([FULL])], connect_failures=1)
+    gw = _watched_gateway(tmp_path, client, time)
+    with MediaSink(tmp_path / "t.part") as sink:
+        assert await gw.download_media(IC, {"id": 7}, sink) is True
+    assert client.events == [
+        "download", "disconnect", "connect-failed", "disconnect", "connect", "download",
+    ]
+    assert sink.sha256 == hashlib.sha256(FULL).hexdigest()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_is_carried_to_the_next_file_after_a_phase_stop(
+    tmp_path: Path,
+) -> None:
+    """Four stalls end the phase; the connection is still suspect, so the next
+    download (a later file or run segment) reconnects before it starts."""
+    time = _FakeTime()
+    client = _WatchedClient([_Hang([b"x"]) for _ in range(4)] + [_Step([FULL])])
+    gw = _watched_gateway(tmp_path, client, time)
+    with MediaSink(tmp_path / "a.part") as sink, pytest.raises(PhaseStop):
+        await gw.download_media(IC, {"id": 7}, sink)
+    client.events.clear()
+    with MediaSink(tmp_path / "b.part") as sink:
+        assert await gw.download_media(IC, {"id": 8}, sink) is True
+    assert client.events == ["disconnect", "connect", "download"]

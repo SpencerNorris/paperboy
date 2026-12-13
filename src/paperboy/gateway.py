@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
-from paperboy.stall_watchdog import run_with_stall_watchdog
+from paperboy.stall_watchdog import DownloadStalled, run_with_stall_watchdog
 
 if TYPE_CHECKING:
     from telethon import TelegramClient
@@ -28,6 +29,9 @@ if TYPE_CHECKING:
 
     from paperboy.budget import Budget
     from paperboy.media_sink import MediaSink
+
+
+log = logging.getLogger("paperboy.gateway")
 
 
 class Gateway(Protocol):
@@ -668,21 +672,71 @@ class TelethonGateway:
         self.budget = budget
         self._monotonic = monotonic
         self._sleep = sleep
+        # Set when a download attempt stalls (#110): the next download attempt
+        # reconnects first, so it never reuses the wedged connection.
+        self._reconnect_before_download = False
 
     def _watched(
-        self, awaitable: Awaitable[object], progress: Callable[[], int], what: str
+        self, start: Callable[[], Awaitable[object]], progress: Callable[[], int], what: str
     ) -> Awaitable[object]:
-        """Wrap one download attempt in the stall watchdog (#110): no new bytes
-        for `settings.media_stall_seconds` cancels it and raises `TimeoutError`,
-        which `Budget.call` retries as a transient error."""
-        return run_with_stall_watchdog(
-            awaitable,
-            progress=progress,
-            stall_seconds=self.budget.settings.media_stall_seconds,
-            what=what,
-            monotonic=self._monotonic,
-            sleep=self._sleep,
+        """One download attempt under the stall watchdog (#110), for a
+        `Budget.call` factory to return. `start` builds the Telethon download
+        coroutine; it is called only after any pending reconnect."""
+        return self._run_watched(start, progress, what)
+
+    async def _run_watched(
+        self, start: Callable[[], Awaitable[object]], progress: Callable[[], int], what: str
+    ) -> object:
+        """Reconnect first if the previous download stalled, then run `start()`
+        under the watchdog: no new bytes for `settings.media_stall_seconds`
+        cancels it and raises `DownloadStalled`, which `Budget.call` retries as a
+        transient error."""
+        if self._reconnect_before_download:
+            await self._reconnect(what)
+        try:
+            return await run_with_stall_watchdog(
+                start(),
+                progress=progress,
+                stall_seconds=self.budget.settings.media_stall_seconds,
+                what=what,
+                monotonic=self._monotonic,
+                sleep=self._sleep,
+            )
+        except DownloadStalled:
+            self._reconnect_before_download = True
+            raise
+
+    async def _reconnect(self, what: str) -> None:
+        """Drop every connection and connect again, through Telethon's public
+        `disconnect()` / `connect()`.
+
+        Why: cancelling a Telethon download does not return its borrowed
+        exported-DC sender (Telethon 1.44 never runs the download iterator's
+        `close()` on cancel), so that sender's borrow count never reaches zero
+        and it is never cleaned up or reconnected. A retry on a foreign-DC file
+        would reuse the same, possibly wedged, connection. `disconnect()`
+        disconnects the main sender and ALL borrowed senders and forgets them;
+        `connect()` re-opens the main connection with the same auth key (one
+        session at a time, never two), and the next foreign-DC download exports
+        a fresh sender. The session is a `StringSession` (`app.build_client`),
+        whose `close()` is a no-op, so the client is reusable afterwards.
+
+        If `connect()` raises (an `OSError`/`ConnectionError`), the flag stays
+        set and the exception propagates out of this attempt, so `Budget.call`
+        retries it as transient and the next attempt reconnects again.
+        """
+        log.warning(
+            "%s: reconnecting to Telegram before the next download attempt "
+            "(drops the stalled connection and every exported DC sender)", what,
         )
+        # Inside a running loop `disconnect()` returns an awaitable (a shielded
+        # task); it returns None only when it ran the loop itself.
+        pending = self.client.disconnect()
+        if pending is not None:
+            await pending
+        await self.client.connect()
+        self._reconnect_before_download = False
+        log.info("%s: reconnected", what)
 
     async def resolve(self, target_value: str) -> dict:
         from telethon.tl.functions.contacts import ResolveUsernameRequest
@@ -921,7 +975,7 @@ class TelethonGateway:
                 # (#110) turns a download that stops delivering bytes into a
                 # retryable `TimeoutError`; the sink's byte count is progress.
                 return self._watched(
-                    self.client.download_media(tl_message, file=cast(Any, sink)),
+                    lambda: self.client.download_media(tl_message, file=cast(Any, sink)),
                     lambda: sink.size,
                     f"upload.getFile for msg {msg_id}",
                 )
@@ -1133,7 +1187,7 @@ class TelethonGateway:
             # Telethon calls `progress_callback(f.tell(), size)` after every
             # chunk of its in-memory buffer; the watchdog (#110) reads it.
             return self._watched(
-                self.client.download_file(
+                lambda: self.client.download_file(
                     location, file=cast(Any, bytes), dc_id=cast(Any, photo.get("dc_id")),
                     progress_callback=_on_progress,
                 ),

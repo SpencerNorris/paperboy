@@ -52,16 +52,49 @@ not fill the disk.
   `progress_callback`). If the count has not changed for
   `media_stall_seconds`, it logs a WARNING (`upload.getFile for msg <id>
   stalled: no new bytes for <n>s (<bytes> bytes received)`), cancels the
-  child, waits for it to finish, and raises `TimeoutError`. `Budget.call`
-  treats that as a transient error: a fresh attempt with `sink.reset()` after
-  the usual 5/10/20 s x factor backoff, and a 4th stall ends the phase with a
-  `PhaseStop` naming the msg id. It only counts *gaps* in progress, never a
-  file's total time, so a large video at ~0.25 MB/s is never cut off. A
-  cancellation from outside (Ctrl-C, the run ending) still wins: it
-  propagates as a cancellation, not a stall, and the child is always
-  cancelled and awaited first, so no task leaks. The watchdog's clock is
-  `time.monotonic` (injectable on `TelethonGateway` for tests), not
-  `Budget`'s wall clock.
+  child, waits for it to finish, and raises `DownloadStalled` (a
+  `TimeoutError`). `Budget.call` treats that as a transient error: a fresh
+  attempt with `sink.reset()` after the usual 5/10/20 s x factor backoff, and
+  a 4th stall ends the phase with a `PhaseStop` naming the msg id. It only
+  counts *gaps* in progress, never a file's total time, so a large video at
+  ~0.25 MB/s is never cut off.
+  - **Granularity.** Progress advances only when a whole `upload.getFile`
+    part arrives (up to 512 KB). A link slower than about 1.7 KB/s
+    (512 KB / 300 s) would trip the 300 s default on a healthy download; on
+    such a link raise `--media-stall-seconds`.
+  - **Reconnect before the retry.** Cancelling a Telethon download does not
+    return its borrowed exported-DC sender (Telethon 1.44 never runs the
+    download iterator's `close()` on cancel), so a retry on a foreign-DC file
+    would reuse the same, possibly wedged, connection. After a stall the
+    gateway's next download attempt first calls Telethon's public
+    `client.disconnect()` (closes the main connection and every borrowed DC
+    sender, and forgets them) and then `client.connect()` (same auth key,
+    one session at a time; the next foreign-DC download exports a fresh
+    sender). It logs a WARNING `upload.getFile for msg <id>: reconnecting to
+    Telegram before the next download attempt ...`. A failed `connect()` is a
+    transient error of that attempt, so `Budget` retries it and the next
+    attempt reconnects again; after a `PhaseStop` the next file reconnects
+    first. The reconnect is connection-level, like Telethon's own
+    auto-reconnect, so it is not counted as an RPC by `Budget` (`connect()`
+    sends `help.getConfig` in its init request, as at startup). The session
+    is a `StringSession`, whose `close()` is a no-op, so the client stays
+    reusable.
+  - **Bounded reap.** The cancelled child is awaited for at most 30 s
+    (`REAP_TIMEOUT_SECONDS`). Cancellation is best-effort: a child that
+    ignores it (e.g. Telethon cleanup blocked on a dead connection) is
+    abandoned with an ERROR (`... cancelled attempt did not finish within
+    30s; abandoning it`), and a done-callback logs how it finally ends; the
+    reconnect above then closes the connection it is blocked on.
+  - **Cancellation.** A cancellation from outside (Ctrl-C, the run ending)
+    still wins, including one that arrives during the reap: it propagates as
+    a cancellation, not a stall.
+  - **Clock.** The watchdog's clock is `time.monotonic` (injectable on
+    `TelethonGateway` for tests), not `Budget`'s wall clock.
+  - **Live check (operator).** After a stall the log should show, within
+    seconds: the `stalled: no new bytes` WARNING, `transient error on
+    upload.getFile (DownloadStalled); retry attempt 1/3`, then the
+    `reconnecting to Telegram` WARNING and the retried download. An ERROR
+    `abandoning it` means Telethon did not honour the cancel.
 - **Declared-size guard.** `_recorded_size` (document size, or the largest
   photo/`VideoSize` variant) becomes the sink's `limit`. A stream that
   exceeds it raises `MediaSizeExceeded` (not an `OSError`, so `Budget` does
